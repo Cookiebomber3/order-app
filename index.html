@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Work Orders</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.4 system-ui, sans-serif; background: #f4f5f7; color: #111; }
+  header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 12px 16px; background: #fff; border-bottom: 1px solid #ddd; }
+  nav { display: flex; flex-wrap: wrap; gap: 8px; }
+  .who { margin-left: auto; }
+  main { padding: 16px; }
+  h1 { margin: 0 0 12px; font-size: 24px; }
+  h2 { font-size: 18px; margin: 24px 0 8px; }
+  button, select, input, textarea { font: inherit; border-radius: 8px; border: 1px solid #c8ccd4; padding: 8px 12px; background: #fff; color: #111; }
+  button { cursor: pointer; }
+  button.primary, nav button.active { background: #2563eb; border-color: #2563eb; color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  .tools { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .job { display: flex; flex-wrap: wrap; gap: 12px 16px; align-items: flex-start; background: #fff; border-radius: 14px; padding: 14px; margin-bottom: 10px; overflow-wrap: anywhere; }
+  .cell { min-width: 110px; max-width: 220px; }
+  .cell.wide { flex: 1; min-width: 200px; max-width: none; white-space: pre-wrap; }
+  .label { display: block; font-size: 12px; color: #666; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; align-items: center; }
+  .gallery { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 8px; }
+  .gallery img { width: 120px; height: 90px; object-fit: cover; border-radius: 8px; cursor: pointer; }
+  .gallery img.big { width: 100%; height: auto; max-width: 700px; }
+  .compact .job { padding: 8px 14px; margin-bottom: 6px; font-size: 14px; }
+  .compact .gallery img { width: 48px; height: 36px; }
+  .compact .gallery img.big { width: 100%; height: auto; }
+  form { display: grid; gap: 12px; max-width: 520px; }
+  form label { display: grid; gap: 4px; }
+  .yesno { display: flex; gap: 8px; align-items: center; }
+  button.yes.on { background: #dc2626; border-color: #dc2626; color: #fff; }
+  button.no.on { background: #16a34a; border-color: #16a34a; color: #fff; }
+  .pill { display: inline-block; padding: 0 10px; border-radius: 99px; color: #fff; background: #6b7280; }
+  .pill.yes { background: #dc2626; } .pill.no { background: #16a34a; }
+  .pill.s-acknowledged { background: #2563eb; } .pill.s-completed { background: #7c3aed; }
+  .pill.s-pending-approval { background: #d97706; } .pill.s-signed-off { background: #111827; }
+  table { border-collapse: collapse; background: #fff; border-radius: 8px; }
+  td, th { padding: 6px 10px; text-align: left; border-bottom: 1px solid #eee; }
+  .note { color: #666; max-width: 520px; }
+</style>
+</head>
+<body>
+<header>
+  <nav id="nav"></nav>
+  <label class="who">Viewing as <select id="who"></select></label>
+</header>
+<main id="main"></main>
+<script>
+const KEY = 'order-app-v3';
+const WEEK = 7 * 24 * 60 * 60 * 1000;
+const person = name => ({ name, phone: '', email: '', rate: '' });
+
+let data = {
+  orders: [],
+  sites: [{ siteId: 'SITE-001', vp: 'v1' }, { siteId: 'SITE-002', vp: 'v2' }],
+  people: { manager: person('Manager'), v1: person('Vendor Partner 1'), v2: person('Vendor Partner 2'), v3: person('Vendor Partner 3') }
+};
+try { const saved = JSON.parse(localStorage.getItem(KEY)); if (saved) data = saved; } catch (e) {}
+
+// [label, key, type] in the order they appear in each row
+const COLS = [
+  ['Date', 'date', 'date'], ['Outside of 24hr window', 'outside', 'yesno'], ['Site ID', 'siteId'],
+  ['Vendor Partner', 'vp', 'vp'], ['Requester', 'requester'], ['Exact request', 'request', 'long'],
+  ['Request received', 'received', 'dt'], ['VP notified', 'vpNotified', 'dt'], ['Acknowledged', 'ackAt', 'dt'],
+  ['Work completed', 'completed', 'dt'], ['Signed off', 'signedAt', 'dt'], ['Area manager', 'areaManager']
+];
+
+let who = 'manager', tab = 'Current Requests', compact = false, editing = null, prefill = null;
+const isManager = () => who === 'manager';
+const nameOf = id => (data.people[id] && data.people[id].name) || id || '';
+const vpIds = () => Object.keys(data.people).filter(id => id !== 'manager');
+const archived = j => j.status === 'Signed off' || j.status === 'Declined';
+
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(data)); return true; }
+  catch (e) { alert('Could not save. Browser storage may be full (pictures take space) or blocked.'); return false; }
+}
+// Applies a change, saves it, and undoes it if saving fails.
+function change(fn) {
+  const before = JSON.stringify(data);
+  fn();
+  if (!save()) data = JSON.parse(before);
+  render();
+}
+function go(name) { tab = name; editing = prefill = null; render(); }
+
+// Builds elements with text only, so typed text is never run as HTML.
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children.filter(Boolean));
+  return node;
+}
+const button = (text, onclick, className = '') => el('button', { type: 'button', textContent: text, onclick, className });
+const cell = (label, value, wide) =>
+  el('div', { className: wide ? 'cell wide' : 'cell' }, el('span', { className: 'label', textContent: label }), value || '—');
+
+const pad = n => String(n).padStart(2, '0');
+const nowLocal = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const showDate = v => v ? v.slice(5, 7) + '/' + v.slice(8, 10) + '/' + v.slice(0, 4) : '';
+const showTime = v => v ? showDate(v) + ' ' + v.slice(11) : '';
+const show = (job, key, type) => type === 'date' ? showDate(job[key]) : type === 'dt' ? showTime(job[key]) : type === 'vp' ? nameOf(job[key]) : job[key];
+const defaultVp = siteId => (data.sites.find(s => s.siteId === siteId) || {}).vp || '';
+
+// Shrinks pictures so they fit in browser storage.
+async function shrink(file) {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 900 / Math.max(bitmap.width, bitmap.height));
+  const canvas = el('canvas', { width: Math.round(bitmap.width * scale), height: Math.round(bitmap.height * scale) });
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', 0.7);
+}
+const shrinkAll = (files, by, kind) => Promise.all([...files].map(async f => ({ src: await shrink(f), by, kind })));
+
+function uncomplete(job) {
+  job.status = 'Acknowledged';
+  if (job.autoCompleted) { job.completed = ''; job.autoCompleted = false; }
+}
+
+function jobRow(job) {
+  const actions = el('div', { className: 'actions' });
+  const st = job.status;
+
+  if (isManager()) {
+    if (st === 'Pending approval') {
+      actions.append(
+        button('Approve', () => change(() => { job.status = 'Acknowledged'; job.ackAt = nowLocal(); }), 'primary'),
+        button('Decline', () => { if (confirm('Decline this ancillary request?')) change(() => { job.status = 'Declined'; job.declined = true; job.closedAt = Date.now(); }); }));
+    } else if (archived(job)) {
+      actions.append(
+        button('Move to current', () => change(() => {
+          job.closedAt = null; job.signedAt = '';
+          if (job.declined) { job.declined = false; job.status = 'Pending approval'; }
+          else job.status = job.completed ? 'Completed' : job.ackAt ? 'Acknowledged' : 'New';
+        })),
+        button('Reuse details', () => { prefill = job; editing = null; tab = '+ New Request'; render(); }));
+    } else {
+      actions.append(button('Sign off', () => {
+        if (st !== 'Completed' && !confirm('The Vendor Partner has not marked this completed. Sign off anyway?')) return;
+        change(() => { job.status = 'Signed off'; job.signedAt = nowLocal(); job.closedAt = Date.now(); });
+      }, st === 'Completed' ? 'primary' : ''));
+      if (st === 'Completed') actions.append(button('Send back', () => change(() => uncomplete(job))));
+      actions.append(
+        button('Edit', () => { editing = job; tab = '+ New Request'; render(); }),
+        button('Delete', () => { if (confirm('Delete this request for good?')) change(() => data.orders = data.orders.filter(o => o !== job)); }));
+    }
+  } else if (st === 'New') {
+    actions.append(button('Acknowledge', () => change(() => { job.status = 'Acknowledged'; job.ackAt = nowLocal(); }), 'primary'));
+  } else if (st === 'Acknowledged') {
+    const pics = el('input', { type: 'file', accept: 'image/*', multiple: true });
+    pics.onchange = async () => {
+      try { const added = await shrinkAll(pics.files, who, 'Completion'); change(() => job.images.push(...added)); }
+      catch (e) { alert('A picture could not be read. Try JPG or PNG files.'); }
+    };
+    actions.append(el('label', {}, 'Add pictures: ', pics),
+      button('Completed', () => {
+        if (!job.images.some(i => i.kind === 'Completion') && !confirm('No completion picture is attached. Mark completed anyway?')) return;
+        change(() => { job.status = 'Completed'; if (!job.completed) { job.completed = nowLocal(); job.autoCompleted = true; } });
+      }, 'primary'));
+  } else if (st === 'Completed') {
+    actions.append(button('Mark not complete', () => change(() => uncomplete(job))));
+  }
+
+  const gallery = job.images.length ? el('div', { className: 'gallery' }, ...job.images.map(img => {
+    const i = el('img', { src: img.src, alt: img.kind + ' picture', title: `${img.kind} picture from ${nameOf(img.by)}`, onclick: () => i.classList.toggle('big') });
+    return i;
+  })) : null;
+
+  const cells = COLS.map(([label, key, type]) => type === 'yesno'
+    ? cell(label, job[key] && el('span', { className: 'pill ' + job[key].toLowerCase(), textContent: job[key] }))
+    : cell(label, show(job, key, type), type === 'long'));
+
+  return el('div', { className: 'job' }, ...cells,
+    cell('Type', job.ancillary ? 'Ancillary' : 'Standard'),
+    cell('Status', el('span', { className: 'pill s-' + st.toLowerCase().replace(/ /g, '-'), textContent: st })),
+    actions, gallery);
+}
+
+function listView() {
+  const past = tab === 'Completed Orders';
+  let jobs = data.orders.filter(o => archived(o) === past);
+  if (!isManager()) jobs = jobs.filter(o => o.vp === who && (!past || Date.now() - o.closedAt < WEEK));
+  const tools = el('div', { className: 'tools' });
+  if (past) tools.append(button(compact ? 'Larger rows' : 'Compact rows', () => { compact = !compact; render(); }));
+  if (isManager()) tools.append(button('Export all to Excel', exportXlsx));
+  const note = !isManager() && past ? el('p', { className: 'note', textContent: 'Showing the last 7 days.' }) : null;
+  return el('div', { className: past && compact ? 'compact' : '' }, tools, note,
+    ...(jobs.length ? jobs.map(jobRow) : [el('p', { textContent: 'Nothing here yet.' })]));
+}
+
+function field(label, name, value = '', type = 'text') {
+  const input = type === 'long' ? el('textarea', { name, value, rows: 5 }) : el('input', { name, type, value });
+  return el('label', {}, label, input);
+}
+function select(label, name, options, value) {
+  const s = el('select', { name }, ...options.map(([v, t]) => el('option', { value: v, textContent: t })));
+  s.value = value;
+  return el('label', {}, label, s);
+}
+function yesNo(label, name, value) {
+  const hidden = el('input', { type: 'hidden', name, value });
+  const buttons = ['Yes', 'No'].map(choice => button(choice, () => { hidden.value = choice; paint(); }));
+  const paint = () => buttons.forEach(b => b.className = b.textContent.toLowerCase() + (hidden.value === b.textContent ? ' on' : ''));
+  paint();
+  return el('div', {}, el('div', { textContent: label }), el('div', { className: 'yesno' }, ...buttons), hidden);
+}
+
+// Manager: create or edit a request
+function orderForm() {
+  if (!data.sites.length) return el('p', { className: 'note', textContent: 'Add at least one site (with its Vendor Partner) in Settings first.' });
+  const job = editing, src = job || prefill || {};
+  const now = nowLocal();
+  const start = job || { ...src, date: now.slice(0, 10), outside: '', received: now, vpNotified: '', completed: '' };
+  const siteIds = data.sites.map(s => s.siteId);
+  if (start.siteId && !siteIds.includes(start.siteId)) siteIds.push(start.siteId);
+  const siteValue = start.siteId || siteIds[0];
+  const siteLabel = select('Site ID', 'siteId', siteIds.map(s => [s, s]), siteValue);
+  const vpLabel = select('Vendor Partner (set by site, can be changed)', 'vp', vpIds().map(id => [id, nameOf(id)]), start.vp || defaultVp(siteValue));
+  siteLabel.querySelector('select').onchange = e => { vpLabel.querySelector('select').value = defaultVp(e.target.value) || vpLabel.querySelector('select').value; };
+  const pictures = el('input', { type: 'file', accept: 'image/*', multiple: true });
+  const submit = el('button', { className: 'primary', textContent: job ? 'Save changes' : 'Create request' });
+
+  const form = el('form', {},
+    field('Date', 'date', start.date || '', 'date'), yesNo('Outside of 24hr window', 'outside', start.outside || ''),
+    siteLabel, vpLabel, field('Requester', 'requester', start.requester || ''),
+    field('Exact request', 'request', start.request || '', 'long'),
+    field('Request received (you can overwrite)', 'received', start.received || '', 'datetime-local'),
+    field('VP notified', 'vpNotified', start.vpNotified || '', 'datetime-local'),
+    ...(job ? [field('Work completed', 'completed', start.completed || '', 'datetime-local')] : []),
+    field('Area manager', 'areaManager', start.areaManager || ''),
+    el('label', {}, 'Pictures (optional)', pictures), submit);
+
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const keys = ['date', 'outside', 'siteId', 'vp', 'requester', 'request', 'received', 'vpNotified', 'areaManager', ...(job ? ['completed'] : [])];
+    const values = Object.fromEntries(keys.map(k => [k, form.elements[k].value.trim()]));
+    if (!values.request) return alert('Please fill in the exact request.');
+    submit.disabled = true;
+    let added;
+    try { added = await shrinkAll(pictures.files, 'manager', 'Request'); }
+    catch (err) { submit.disabled = false; return alert('A picture could not be read. Try JPG or PNG files.'); }
+    const reused = !job && prefill ? (prefill.images || []).filter(i => i.kind === 'Request') : [];
+    change(() => {
+      if (job) {
+        if (values.completed !== job.completed) job.autoCompleted = false;
+        Object.assign(job, values, { images: [...job.images, ...added] });
+      } else {
+        data.orders.unshift({ id: Date.now() + '-' + Math.random().toString(36).slice(2), ancillary: false, status: 'New',
+          ackAt: '', completed: '', signedAt: '', closedAt: null, autoCompleted: false, declined: false,
+          ...values, images: [...reused, ...added] });
+      }
+      tab = 'Current Requests'; editing = prefill = null;
+    });
+  };
+  return form;
+}
+
+// Vendor Partner: ask for extra work
+function ancillaryForm() {
+  const mine = data.sites.filter(s => s.vp === who);
+  if (!mine.length) return el('p', { className: 'note', textContent: 'No sites are assigned to you yet. Ask the manager to assign one in Settings.' });
+  const pictures = el('input', { type: 'file', accept: 'image/*', multiple: true });
+  const submit = el('button', { className: 'primary', textContent: 'Send to manager for approval' });
+  const form = el('form', {},
+    el('p', { className: 'note', textContent: 'An ancillary request goes to the manager. It becomes active work once approved.' }),
+    select('Site ID', 'siteId', mine.map(s => [s.siteId, s.siteId]), mine[0].siteId),
+    field('Describe the extra work', 'request', '', 'long'),
+    el('label', {}, 'Pictures', pictures), submit);
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const request = form.elements.request.value.trim();
+    if (!request) return alert('Please describe the extra work.');
+    submit.disabled = true;
+    let images;
+    try { images = await shrinkAll(pictures.files, who, 'Request'); }
+    catch (err) { submit.disabled = false; return alert('A picture could not be read. Try JPG or PNG files.'); }
+    const now = nowLocal();
+    change(() => {
+      data.orders.unshift({ id: Date.now() + '-' + Math.random().toString(36).slice(2), ancillary: true, status: 'Pending approval',
+        date: now.slice(0, 10), outside: '', siteId: form.elements.siteId.value, vp: who, requester: nameOf(who), request,
+        received: now, vpNotified: '', ackAt: '', completed: '', signedAt: '', closedAt: null, areaManager: '',
+        autoCompleted: false, declined: false, images });
+      tab = 'Current Requests';
+    });
+  };
+  return form;
+}
+
+function settingsView() {
+  const p = data.people[who];
+  const keys = [['Name', 'name'], ['Phone', 'phone'], ['Email', 'email']];
+  if (!isManager()) keys.push(['Rate', 'rate']);
+  const form = el('form', {}, ...keys.map(([label, key]) => field(label, key, p[key])), el('button', { className: 'primary', textContent: 'Save' }));
+  form.onsubmit = e => { e.preventDefault(); change(() => keys.forEach(([, key]) => p[key] = form.elements[key].value.trim())); };
+  if (!isManager()) return form;
+
+  const rows = data.sites.map(site => {
+    const s = select('', 'vp', vpIds().map(id => [id, nameOf(id)]), site.vp);
+    s.querySelector('select').onchange = e => change(() => site.vp = e.target.value);
+    return el('tr', {}, el('td', { textContent: site.siteId }), el('td', {}, s),
+      el('td', {}, button('Remove', () => { if (confirm('Remove site ' + site.siteId + '?')) change(() => data.sites = data.sites.filter(x => x !== site)); })));
+  });
+  const addSite = el('form', {}, field('New Site ID', 'siteId'),
+    select('Default Vendor Partner', 'vp', vpIds().map(id => [id, nameOf(id)]), vpIds()[0]), el('button', { textContent: 'Add site' }));
+  addSite.onsubmit = e => {
+    e.preventDefault();
+    const siteId = addSite.elements.siteId.value.trim();
+    if (!siteId) return;
+    if (data.sites.some(s => s.siteId.toLowerCase() === siteId.toLowerCase())) return alert('That Site ID already exists.');
+    change(() => data.sites.push({ siteId, vp: addSite.elements.vp.value }));
+  };
+  const addVp = el('form', {}, field('Add a Vendor Partner', 'newName'), el('button', { textContent: 'Add Vendor Partner' }));
+  addVp.onsubmit = e => {
+    e.preventDefault();
+    const name = addVp.elements.newName.value.trim();
+    if (name) change(() => data.people['v' + Date.now()] = person(name));
+  };
+  return el('div', {}, form, el('h2', { textContent: 'Sites and their Vendor Partners' }),
+    el('table', {}, ...rows), el('p'), addSite, el('h2', { textContent: 'Vendor Partners' }), addVp);
+}
+
+// ---- Excel export (a real .xlsx file, built without any outside library) ----
+const CRC = (() => { const t = []; for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+const crc32 = b => { let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = CRC[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+const u16 = n => [n & 255, (n >> 8) & 255];
+const u32 = n => [n & 255, (n >>> 8) & 255, (n >>> 16) & 255, (n >>> 24) & 255];
+function makeZip(files) {
+  const enc = new TextEncoder(), parts = [], central = [];
+  let offset = 0;
+  for (const [name, text] of files) {
+    const nm = enc.encode(name), body = enc.encode(text), crc = crc32(body);
+    const local = new Uint8Array([0x50, 0x4b, 3, 4, ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0x21), ...u32(crc), ...u32(body.length), ...u32(body.length), ...u16(nm.length), ...u16(0), ...nm]);
+    central.push(new Uint8Array([0x50, 0x4b, 1, 2, ...u16(20), ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0x21), ...u32(crc), ...u32(body.length), ...u32(body.length), ...u16(nm.length), ...u16(0), ...u16(0), ...u16(0), ...u16(0), ...u32(0), ...u32(offset), ...nm]));
+    parts.push(local, body);
+    offset += local.length + body.length;
+  }
+  const size = central.reduce((n, c) => n + c.length, 0);
+  return new Blob([...parts, ...central, new Uint8Array([0x50, 0x4b, 5, 6, 0, 0, 0, 0, ...u16(files.length), ...u16(files.length), ...u32(size), ...u32(offset), 0, 0])],
+    { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+}
+const xml = v => String(v ?? '').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const colName = i => String.fromCharCode(65 + i);
+
+function exportXlsx() {
+  const head = ['Type', 'Status', ...COLS.map(c => c[0]), 'Pictures'];
+  const rows = [head, ...data.orders.map(j => [j.ancillary ? 'Ancillary' : 'Standard', j.status,
+    ...COLS.map(([, key, type]) => show(j, key, type)), j.images.length])];
+  const sheet = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+    '<cols><col min="1" max="' + head.length + '" width="22" customWidth="1"/></cols><sheetData>' +
+    rows.map((r, y) => `<row r="${y + 1}">` + r.map((v, x) => typeof v === 'number'
+      ? `<c r="${colName(x)}${y + 1}"><v>${v}</v></c>`
+      : `<c r="${colName(x)}${y + 1}" t="inlineStr"><is><t xml:space="preserve">${xml(v)}</t></is></c>`).join('') + '</row>').join('') +
+    '</sheetData></worksheet>';
+  const head1 = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  const blob = makeZip([
+    ['[Content_Types].xml', head1 + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'],
+    ['_rels/.rels', head1 + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'],
+    ['xl/workbook.xml', head1 + '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Requests" sheetId="1" r:id="rId1"/></sheets></workbook>'],
+    ['xl/_rels/workbook.xml.rels', head1 + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'],
+    ['xl/worksheets/sheet1.xml', sheet]
+  ]);
+  const link = el('a', { href: URL.createObjectURL(blob), download: 'work-orders.xlsx' });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+function render() {
+  const tabs = isManager() ? ['Current Requests', '+ New Request', 'Completed Orders', 'Settings']
+    : ['Current Requests', '+ Ancillary Request', 'Completed Orders', 'Settings'];
+  if (!tabs.includes(tab)) tab = tabs[0];
+  document.getElementById('nav').replaceChildren(...tabs.map(t => button(t, () => go(t), t === tab ? 'active' : '')));
+  const sel = document.getElementById('who');
+  sel.replaceChildren(...Object.keys(data.people).map(id => el('option', { value: id, textContent: id === 'manager' ? `${nameOf(id)} (manager)` : nameOf(id) })));
+  sel.value = who;
+  sel.onchange = () => { who = sel.value; editing = prefill = null; render(); };
+  const view = tab === '+ New Request' ? orderForm() : tab === '+ Ancillary Request' ? ancillaryForm() : tab === 'Settings' ? settingsView() : listView();
+  const title = tab === '+ New Request' && editing ? 'Edit request' : tab;
+  document.getElementById('main').replaceChildren(el('h1', { textContent: title }), view);
+}
+render();
+</script>
+</body>
+</html>
